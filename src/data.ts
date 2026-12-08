@@ -10,6 +10,7 @@ import {
     type Extension,
     type TextEditor,
     type WorkspaceFolder,
+    TabInputTerminal,
     extensions,
     window,
     workspace
@@ -44,7 +45,7 @@ export class Data implements Disposable {
     public editor: TextEditor | undefined;
 
     public constructor() {
-        this.editor = window.activeTextEditor;
+        this.editor = window.activeTextEditor ?? this.editorBehindTerminal();
         this.requireGitApi().then((api) => {
             this._gitApi = api;
             this.updateGitInfo();
@@ -61,9 +62,17 @@ export class Data implements Disposable {
 
                 if (e) this.debug(`root(): window.onDidChangeActiveTextEditor: got URI '${e.document.uri.scheme}'`);
 
-                this.editor = e;
+                this.editor = e ?? this.editorBehindTerminal();
             })
         );
+    }
+
+    private editorBehindTerminal(): TextEditor | undefined {
+        if (!(window.tabGroups.activeTabGroup.activeTab?.input instanceof TabInputTerminal)) return undefined;
+
+        if (this.editor && !this.editor.document.isClosed) return this.editor;
+
+        return window.visibleTextEditors.find((v) => ALLOWED_SCHEME.includes(v.document.uri.scheme));
     }
 
     public get fileName(): string | undefined {
@@ -234,8 +243,8 @@ export class Data implements Disposable {
     private repo(api: GitApi): Repository | undefined {
         const repos = api.repositories;
 
-        if (window.activeTextEditor) {
-            const _file = parse(window.activeTextEditor.document.uri.fsPath);
+        if (this.editor) {
+            const _file = parse(this.editor.document.uri.fsPath);
             return extractRepo(repos, _file.dir);
         }
 
