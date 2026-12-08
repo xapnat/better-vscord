@@ -9,8 +9,11 @@ import {
     type Disposable,
     type Extension,
     type TextEditor,
+    type Uri,
     type WorkspaceFolder,
+    EventEmitter,
     TabInputTerminal,
+    TabInputText,
     extensions,
     window,
     workspace
@@ -34,6 +37,13 @@ function extractRepo(repos: Repository[], comparePath: string): Repository | und
     return repo;
 }
 
+function isOpenInTab(uri: Uri): boolean {
+    const target = uri.toString();
+    return window.tabGroups.all.some((group) =>
+        group.tabs.some((tab) => tab.input instanceof TabInputText && tab.input.uri.toString() === target)
+    );
+}
+
 export class Data implements Disposable {
     protected _gitApi: GitApi | undefined;
     protected _repo: Repository | undefined;
@@ -44,35 +54,48 @@ export class Data implements Disposable {
 
     public editor: TextEditor | undefined;
 
+    private readonly editorChangeEmitter = new EventEmitter<TextEditor | undefined>();
+    public readonly onDidChangeEditor = this.editorChangeEmitter.event;
+
     public constructor() {
-        this.editor = window.activeTextEditor ?? this.editorBehindTerminal();
+        this.editor = this.resolveEditor();
         this.requireGitApi().then((api) => {
             this._gitApi = api;
             this.updateGitInfo();
         });
         this.rootListeners.push(
-            // TODO: there's a small delay when switching file, it will fire a event where e will be null, then after a few ms, it will fire again with non-null e, figure out how to work around that
+            this.editorChangeEmitter,
             window.onDidChangeActiveTextEditor((e) => {
-                this.debug("root(): window.onDidChangeActiveTextEditor");
-
-                if (e && !ALLOWED_SCHEME.includes(e.document.uri.scheme))
-                    return this.debug(
-                        `root(): window.onDidChangeActiveTextEditor: got unallowed scheme, got '${e.document.uri.scheme}'`
-                    );
-
-                if (e) this.debug(`root(): window.onDidChangeActiveTextEditor: got URI '${e.document.uri.scheme}'`);
-
-                this.editor = e ?? this.editorBehindTerminal();
-            })
+                this.debug(`root(): window.onDidChangeActiveTextEditor: got URI '${e?.document.uri.scheme ?? ""}'`);
+                this.refreshEditor();
+            }),
+            window.tabGroups.onDidChangeTabs(() => this.refreshEditor()),
+            window.tabGroups.onDidChangeTabGroups(() => this.refreshEditor())
         );
     }
 
-    private editorBehindTerminal(): TextEditor | undefined {
-        if (!(window.tabGroups.activeTabGroup.activeTab?.input instanceof TabInputTerminal)) return undefined;
+    private refreshEditor() {
+        const next = this.resolveEditor();
+        if (next === this.editor) return;
+        this.editor = next;
+        this.editorChangeEmitter.fire(next);
+    }
 
-        if (this.editor && !this.editor.document.isClosed) return this.editor;
+    private resolveEditor(): TextEditor | undefined {
+        const active = window.activeTextEditor;
+        if (active) return ALLOWED_SCHEME.includes(active.document.uri.scheme) ? active : this.editor;
 
-        return window.visibleTextEditors.find((v) => ALLOWED_SCHEME.includes(v.document.uri.scheme));
+        const input = window.tabGroups.activeTabGroup.activeTab?.input;
+        const previous = this.editor && isOpenInTab(this.editor.document.uri) ? this.editor : undefined;
+
+        if (input instanceof TabInputTerminal)
+            return previous ?? window.visibleTextEditors.find((v) => ALLOWED_SCHEME.includes(v.document.uri.scheme));
+
+        // the tab model can lag behind onDidChangeActiveTextEditor, onDidChangeTabs resolves it again afterwards
+        if (input instanceof TabInputText && previous && input.uri.toString() === previous.document.uri.toString())
+            return previous;
+
+        return undefined;
     }
 
     public get fileName(): string | undefined {

@@ -137,6 +137,10 @@ export class RPCController {
                 this.checkIdle(window.state);
             }, 500);
         });
+        const editorSwitch = dataClass.onDidChangeEditor(() => {
+            this.activityThrottle.reset();
+            void this.activityThrottle.callable();
+        });
         const fileEdit = workspace.onDidChangeTextDocument((e) => {
             if (e.document !== dataClass.editor?.document) return;
             logInfo("onDidChangeTextDocument()");
@@ -171,7 +175,7 @@ export class RPCController {
             if (e.focused) void this.activityThrottle.callable();
         });
 
-        this.listeners.push(fileSwitch, fileEdit, fileSelectionChanged, debugStart, debugEnd, windowFocus);
+        this.listeners.push(fileSwitch, editorSwitch, fileEdit, fileSelectionChanged, debugStart, debugEnd, windowFocus);
     }
 
     private checkCanSend(isIdling: boolean): boolean {
