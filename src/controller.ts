@@ -141,6 +141,7 @@ export class RPCController {
             this.activityThrottle.reset();
             void this.activityThrottle.callable();
         });
+        const gitChange = dataClass.onDidChangeGit(() => void this.activityThrottle.callable());
         const fileEdit = workspace.onDidChangeTextDocument((e) => {
             if (e.document !== dataClass.editor?.document) return;
             logInfo("onDidChangeTextDocument()");
@@ -175,7 +176,7 @@ export class RPCController {
             if (e.focused) void this.activityThrottle.callable();
         });
 
-        this.listeners.push(fileSwitch, editorSwitch, fileEdit, fileSelectionChanged, debugStart, debugEnd, windowFocus);
+        this.listeners.push(fileSwitch, editorSwitch, gitChange, fileEdit, fileSelectionChanged, debugStart, debugEnd, windowFocus);
     }
 
     private checkCanSend(isIdling: boolean): boolean {

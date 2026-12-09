@@ -1,6 +1,7 @@
 import type { API as GitApi, GitExtension, Remote, Repository } from "./@types/git";
 import { stripCredential } from "./helpers/stripCredential";
-import { basename, parse, sep } from "node:path";
+import { basename, parse, posix, sep } from "node:path";
+import { type GitInfo, readGitInfo } from "./helpers/readGitInfo";
 import { CONFIG_KEYS } from "./constants";
 import gitUrlParse from "git-url-parse";
 import { getConfig } from "./config";
@@ -9,9 +10,9 @@ import {
     type Disposable,
     type Extension,
     type TextEditor,
-    type Uri,
     type WorkspaceFolder,
     EventEmitter,
+    Uri,
     TabInputTerminal,
     TabInputText,
     extensions,
@@ -21,6 +22,7 @@ import {
 
 const ALLOWED_SCHEME = ["file", "vscode-remote", "untitled", "vsls"];
 const API_VERSION: Parameters<GitExtension["getAPI"]>["0"] = 1;
+const FALLBACK_GIT_REFRESH_MS = 15 * 1000;
 
 function extractRepo(repos: Repository[], comparePath: string): Repository | undefined {
     const filterBySub = repos.filter((v) => {
@@ -57,14 +59,25 @@ export class Data implements Disposable {
     private readonly editorChangeEmitter = new EventEmitter<TextEditor | undefined>();
     public readonly onDidChangeEditor = this.editorChangeEmitter.event;
 
+    // vscode.git runs on the remote host over SSH while this extension runs locally, so its API sees no repository there
+    private fallbackGit: GitInfo | undefined;
+    private fallbackGitRun = 0;
+    private fallbackGitTimer: NodeJS.Timeout | undefined;
+    private readonly gitChangeEmitter = new EventEmitter<void>();
+    public readonly onDidChangeGit = this.gitChangeEmitter.event;
+
     public constructor() {
         this.editor = this.resolveEditor();
         this.requireGitApi().then((api) => {
             this._gitApi = api;
             this.updateGitInfo();
         });
+        void this.refreshFallbackGit();
+        this.fallbackGitTimer = setInterval(() => void this.refreshFallbackGit(), FALLBACK_GIT_REFRESH_MS);
+        this.fallbackGitTimer.unref?.();
         this.rootListeners.push(
             this.editorChangeEmitter,
+            this.gitChangeEmitter,
             window.onDidChangeActiveTextEditor((e) => {
                 this.debug(`root(): window.onDidChangeActiveTextEditor: got URI '${e?.document.uri.scheme ?? ""}'`);
                 this.refreshEditor();
@@ -78,7 +91,39 @@ export class Data implements Disposable {
         const next = this.resolveEditor();
         if (next === this.editor) return;
         this.editor = next;
+        this.updateGitInfo();
         this.editorChangeEmitter.fire(next);
+    }
+
+    private async refreshFallbackGit() {
+        const run = ++this.fallbackGitRun;
+        const document = this.editor?.document.uri;
+        const start =
+            document && document.scheme !== "untitled"
+                ? Uri.joinPath(document, "..")
+                : workspace.workspaceFolders?.[0]?.uri;
+
+        let next: GitInfo | undefined;
+        if (start && !this._repo) {
+            try {
+                next = await readGitInfo(start);
+            } catch (error) {
+                this.debug("refreshFallbackGit(): failed", error);
+            }
+        }
+
+        if (run !== this.fallbackGitRun) return;
+
+        const previous = this.fallbackGit;
+        this.fallbackGit = next;
+        if (
+            previous?.root.toString() !== next?.root.toString() ||
+            previous?.branch !== next?.branch ||
+            previous?.remoteUrl !== next?.remoteUrl
+        ) {
+            this.debug(`refreshFallbackGit(): ${next ? `${next.root.toString()} on ${next.branch ?? ""}` : "none"}`);
+            this.gitChangeEmitter.fire();
+        }
     }
 
     private resolveEditor(): TextEditor | undefined {
@@ -174,13 +219,15 @@ export class Data implements Disposable {
     }
 
     public get gitRepoPath(): string | undefined {
-        const v = this._repo?.rootUri.fsPath;
+        const v = this._repo?.rootUri.fsPath ?? this.fallbackGit?.root.fsPath;
         this.debug(`gitRepoPath(): ${v ?? ""}`);
         return v;
     }
 
     public get gitRepoName(): string | undefined {
-        const v = this._repo?.rootUri.fsPath.split(sep).pop();
+        const v = this._repo
+            ? this._repo.rootUri.fsPath.split(sep).pop()
+            : this.fallbackGit && posix.basename(this.fallbackGit.root.path);
         this.debug(`gitRepoName(): ${v ?? ""}`);
         return v;
     }
@@ -194,7 +241,9 @@ export class Data implements Disposable {
     #lastValidGitRemoteUrl = "";
 
     public get gitRemoteUrl(): gitUrlParse.GitUrl | undefined {
-        const v = stripCredential(this._remote?.fetchUrl ?? this._remote?.pushUrl ?? "");
+        const v = stripCredential(
+            (this._repo ? (this._remote?.fetchUrl ?? this._remote?.pushUrl) : this.fallbackGit?.remoteUrl) ?? ""
+        );
         if (!v) return;
 
         const parsed = gitUrlParse(v);
@@ -210,7 +259,7 @@ export class Data implements Disposable {
     }
 
     public get gitBranchName(): string | undefined {
-        const v = this._repo?.state.HEAD?.name;
+        const v = this._repo ? this._repo.state.HEAD?.name : this.fallbackGit?.branch;
         this.debug(`gitBranchName(): ${v ?? ""}`);
         return v;
     }
@@ -256,11 +305,12 @@ export class Data implements Disposable {
             this._repo = undefined;
             this._remote = undefined;
             this.debug(`updateGitInfo(): repo undefined, no api`);
-            return;
+        } else {
+            this._repo = this.repo(this._gitApi);
+            this._remote = this.remote(this._repo);
+            this.debug(`updateGitInfo(): repo ${this.gitRepoPath ?? ""}`);
         }
-        this._repo = this.repo(this._gitApi);
-        this._remote = this.remote(this._repo);
-        this.debug(`updateGitInfo(): repo ${this.gitRepoPath ?? ""}`);
+        void this.refreshFallbackGit();
     }
 
     private repo(api: GitApi): Repository | undefined {
@@ -292,6 +342,7 @@ export class Data implements Disposable {
     }
 
     public dispose(): void {
+        if (this.fallbackGitTimer) clearInterval(this.fallbackGitTimer);
         for (const listener of this.gitApiListeners) listener.dispose();
         this.gitApiListeners = [];
         for (const listener of this.rootListeners) listener.dispose();
