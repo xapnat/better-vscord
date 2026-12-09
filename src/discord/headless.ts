@@ -1,3 +1,4 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SetActivity } from "@xhayper/discord-rpc";
@@ -38,6 +39,40 @@ class ApiError extends Error {
     }
 }
 
+// runs detached and clears the presence once the extension host is gone, even when it was killed before deactivate() finished
+const WATCHDOG_SCRIPT = `
+const fs = require("fs");
+let state, buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf("\\n")) >= 0) {
+        try { state = JSON.parse(buffer.slice(0, index)); } catch {}
+        buffer = buffer.slice(index + 1);
+    }
+});
+process.stdin.on("end", async () => {
+    if (!state || !state.token) return process.exit(0);
+    try {
+        const session = JSON.parse(fs.readFileSync(state.file, "utf8"));
+        if (session.owner !== state.owner) {
+            try { process.kill(session.owner, 0); return process.exit(0); } catch {}
+        }
+        fs.rmSync(state.file, { force: true });
+    } catch {}
+    try {
+        await fetch(state.api + "/users/@me/headless-sessions/delete", {
+            method: "POST",
+            headers: { Authorization: "Bearer " + state.accessToken, "Content-Type": "application/json" },
+            body: JSON.stringify({ token: state.token }),
+            signal: AbortSignal.timeout(15000)
+        });
+    } catch {}
+    process.exit(0);
+});
+`;
+
 const toMillis = (value: number | Date | undefined) => (value instanceof Date ? value.getTime() : value);
 
 const prune = <T extends Record<string, unknown>>(object: T): T | undefined => {
@@ -54,6 +89,7 @@ export class HeadlessPresence {
     private keepAlive: NodeJS.Timeout | undefined;
     private queue: Promise<unknown> = Promise.resolve();
     private buttonsSupported = true;
+    private watchdog: ChildProcess | undefined;
 
     constructor(
         clientId: string,
@@ -155,7 +191,10 @@ export class HeadlessPresence {
 
         try {
             const token = await this.postSession(activity, this.readSession()?.token);
-            if (token) this.writeSession({ token, clientId: this.clientId, owner: process.pid });
+            if (token) {
+                this.writeSession({ token, clientId: this.clientId, owner: process.pid });
+                this.armWatchdog(token, await this.options.oauth.getAccessToken(this.clientId));
+            }
         } catch (error) {
             if (error instanceof NotAuthorizedError) {
                 this.isConnected = false;
@@ -230,15 +269,47 @@ export class HeadlessPresence {
 
     private async deleteSession(force: boolean) {
         const session = this.readSession();
-        if (!session) return;
-        if (!force && this.ownedByOtherWindow(session)) return;
+        if (!session) return this.armWatchdog(undefined);
+        if (!force && this.ownedByOtherWindow(session)) return this.armWatchdog(undefined);
 
         this.removeSessionFile();
         try {
             await this.request("POST", "/users/@me/headless-sessions/delete", { token: session.token });
         } catch (error) {
-            if (error instanceof ApiError && (error.status === 400 || error.status === 404)) return;
-            this.options.log("Failed to clear the Discord presence (it expires on its own within 20 minutes):", error);
+            if (!(error instanceof ApiError && (error.status === 400 || error.status === 404)))
+                this.options.log("Failed to clear the Discord presence (it expires on its own within 20 minutes):", error);
+        }
+        this.armWatchdog(undefined);
+    }
+
+    private armWatchdog(token: string | undefined, accessToken?: string) {
+        if (!token && !this.watchdog) return;
+
+        try {
+            if (!this.watchdog || this.watchdog.exitCode !== null || !this.watchdog.stdin?.writable) {
+                this.watchdog = spawn(process.execPath, ["-e", WATCHDOG_SCRIPT], {
+                    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+                    stdio: ["pipe", "ignore", "ignore"],
+                    detached: true,
+                    windowsHide: true
+                });
+                this.watchdog.on("error", (error) => this.options.log("Presence watchdog failed:", error));
+                this.watchdog.stdin?.on("error", () => undefined);
+                this.watchdog.unref();
+                (this.watchdog.stdin as unknown as { unref?: () => void } | null)?.unref?.();
+            }
+
+            this.watchdog.stdin?.write(
+                `${JSON.stringify({
+                    token,
+                    accessToken,
+                    owner: process.pid,
+                    file: this.options.sessionFile,
+                    api: this.apiBase
+                })}\n`
+            );
+        } catch (error) {
+            this.options.log("Could not start the presence watchdog:", error);
         }
     }
 

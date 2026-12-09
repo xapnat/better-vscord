@@ -1,7 +1,7 @@
 {
     "name": "better-vscord",
     "displayName": "Better VSCord - Discord Rich Presence",
-    "version": "6.1.2",
+    "version": "6.1.3",
     "description": "Discord Rich Presence for VS Code that works without a running Discord client (fork of VSCord)",
     "publisher": "xapnat",
     "license": "MIT",
