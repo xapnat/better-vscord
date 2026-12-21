@@ -50,7 +50,7 @@
     "dependencies": {
         "@xhayper/discord-rpc": "^1.5.1",
         "discord-api-types": "^0.38.64",
-        "filesize": "^11.0.29",
+        "filesize": "^11.0.39",
         "git-url-parse": "^16.1.0",
         "normalize-url": "^10.0.0"
     },
